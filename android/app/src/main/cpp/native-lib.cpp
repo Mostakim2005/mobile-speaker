@@ -483,6 +483,11 @@ public:
 
         oboe::Result res = builder.openStream(mInputStream);
         if (res != oboe::Result::OK || !mInputStream) {
+            LOGI("[Mic] VoiceCommunication openStream failed (%s); retrying with Generic preset", oboe::convertToText(res));
+            builder.setInputPreset(oboe::InputPreset::Generic);
+            res = builder.openStream(mInputStream);
+        }
+        if (res != oboe::Result::OK || !mInputStream) {
             LOGI("[Mic] Failed to open Oboe input stream: %s", oboe::convertToText(res));
             mIsRunning = false;
             mQueueCV.notify_all();

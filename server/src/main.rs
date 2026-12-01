@@ -629,7 +629,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &denoise_enabled,
                                 &ui_stats_tx_server,
                             );
-                            let _ = socket.send_to(&build_mode_packet(audio_mode), target).await;
+                            if audio_mode.wants_mic() {
+                                let vc_msg: &[u8] = if mic_receiver.is_some() { b"AS2P_VCOK" } else { b"AS2P_VCMISS" };
+                                let _ = socket.send_to(vc_msg, target).await;
+                            }
 
                             let mut last_activity_time = std::time::Instant::now();
                             let mut last_ui_update_time = std::time::Instant::now();
@@ -652,6 +655,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     &ui_stats_tx_server,
                                                 );
                                                 let _ = socket.send_to(&build_mode_packet(audio_mode), target).await;
+                                                if audio_mode.wants_mic() {
+                                                    let vc_msg: &[u8] = if mic_receiver.is_some() { b"AS2P_VCOK" } else { b"AS2P_VCMISS" };
+                                                    let _ = socket.send_to(vc_msg, target).await;
+                                                }
                                             }
                                             Some(UiCommand::SetDenoise(d)) => {
                                                 denoise_enabled.store(d, Ordering::Relaxed);
@@ -719,6 +726,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         &denoise_enabled,
                                                         &ui_stats_tx_server,
                                                     );
+                                                }
+                                                if audio_mode.wants_mic() {
+                                                    let vc_msg: &[u8] = if mic_receiver.is_some() { b"AS2P_VCOK" } else { b"AS2P_VCMISS" };
+                                                    let _ = socket.send_to(vc_msg, target).await;
                                                 }
                                             } else if let Some(tick) = parse_resend_request(&buf[..len]) {
                                                 let _ = worker_cmd_tx.try_send(WorkerCommand::Resend(tick));

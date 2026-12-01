@@ -35,10 +35,10 @@ import com.example.audiobtbridge.latency.LatencyManager
 import com.example.audiobtbridge.latency.LatencyMode
 import com.example.audiobtbridge.latency.AudioConfig
 
-enum class AudioDirectionMode(val code: Int, val label: String) {
-    SPEAKER(0, "Speaker"),
-    MIC(1, "Phone Mic"),
-    BOTH(2, "Headset");
+enum class AudioDirectionMode(val code: Int, val label: String, val description: String) {
+    SPEAKER(0, "Speaker", "PC audio → Phone speaker"),
+    MIC(1, "Mic", "Phone microphone → PC virtual mic"),
+    BOTH(2, "Headset", "Both simultaneously (PC → Phone & Phone → PC)");
 
     fun wantsSpeaker(): Boolean = this == SPEAKER || this == BOTH
     fun wantsMic(): Boolean = this == MIC || this == BOTH
@@ -90,6 +90,9 @@ class AudioService : Service() {
 
         private val _audioDirectionModeFlow = MutableStateFlow(AudioDirectionMode.SPEAKER)
         val audioDirectionModeFlow = _audioDirectionModeFlow.asStateFlow()
+
+        private val _virtualCableMissingFlow = MutableStateFlow(false)
+        val virtualCableMissingFlow = _virtualCableMissingFlow.asStateFlow()
 
         private val _latencyModeFlow = MutableStateFlow(LatencyMode.BALANCE)
         val latencyModeFlow = _latencyModeFlow.asStateFlow()
@@ -569,6 +572,10 @@ class AudioService : Service() {
                             _pairingRequiredFlow.value = false
                             lastAudioTime = System.currentTimeMillis()
                             configRetryCount = 0
+                        } else if (len >= 11 && String(data, 0, 11) == "AS2P_VCMISS") {
+                            _virtualCableMissingFlow.value = true
+                        } else if (len >= 9 && String(data, 0, 9) == "AS2P_VCOK") {
+                            _virtualCableMissingFlow.value = false
                         } else if (len >= 10 && String(data, 0, 9) == MODE_PREFIX) {
                             val remoteMode = AudioDirectionMode.fromCode(data[9].toInt() and 0xFF)
                             if (remoteMode != _audioDirectionModeFlow.value) {
@@ -597,6 +604,7 @@ class AudioService : Service() {
                                         .build()
                                 )
                                 Log.i("AS2P_Diag", "[Conn] Server inferred from audio: ${packet.address}")
+                                sendModeToServer(_audioDirectionModeFlow.value)
                             }
                             
                             if (len > AUDIO_HEADER_LEN) {
@@ -835,6 +843,9 @@ class AudioService : Service() {
 
     private fun syncDirectionMode(mode: AudioDirectionMode, notifyServer: Boolean) {
         _audioDirectionModeFlow.value = mode
+        if (!mode.wantsMic()) {
+            _virtualCableMissingFlow.value = false
+        }
         if (isRunning) {
             currentNotification?.let { promoteToForeground(it) }
             if (mode.wantsMic()) {
@@ -923,6 +934,7 @@ class AudioService : Service() {
         serverAddress = null
         resendTarget = null
         _connectedServerFlow.value = null
+        _virtualCableMissingFlow.value = false
     }
 
     /**
@@ -1088,6 +1100,7 @@ class AudioService : Service() {
         _isSearchingFlow.value = false
         _connectedServerFlow.value = null
         _pairingRequiredFlow.value = false
+        _virtualCableMissingFlow.value = false
         _latencyFlow.value = 0.0f
         _latencyHistoryFlow.value = emptyList()
         mediaSession?.release()

@@ -94,6 +94,7 @@ private fun startAudioWithTarget(context: Context, serverIp: String?, token: Str
 fun MainScreen(context: Context) {
     val serviceState by AudioService.serviceState.collectAsState()
     val directionMode by AudioService.audioDirectionModeFlow.collectAsState()
+    val virtualCableMissing by AudioService.virtualCableMissingFlow.collectAsState()
     val latency by AudioService.latencyFlow.collectAsState()
     val history by AudioService.latencyHistoryFlow.collectAsState()
     val currentMode by AudioService.latencyModeFlow.collectAsState()
@@ -123,8 +124,27 @@ fun MainScreen(context: Context) {
         startAudioWithTarget(context, ip, token)
     }
 
+    fun startNumberMatch(statusMessage: String = "Searching Wi-Fi & Hotspot for PC...") {
+        isPairingBusy = true
+        pairingStatusText = statusMessage
+        scope.launch {
+            val challenges = PairingClient.discoverChallenges(context, activePcIp)
+            isPairingBusy = false
+            if (challenges.isEmpty()) {
+                pairingStatusText = "No PC found. Try Scan QR or check Wi-Fi / Hotspot."
+            } else {
+                pairingStatusText = null
+                activeChallenge = challenges.first()
+            }
+        }
+    }
+
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val contents = result.contents ?: return@rememberLauncherForActivityResult
+        val contents = result.contents
+        if (contents == null) {
+            startNumberMatch("QR cancelled — searching local network for Match Code...")
+            return@rememberLauncherForActivityResult
+        }
         val parsed = PairingProtocol.parseQrPayload(contents)
         if (parsed == null) {
             pairingStatusText = "Not a valid Mobile Speaker QR code."
@@ -157,7 +177,7 @@ fun MainScreen(context: Context) {
         if (granted) {
             launchQrScanner()
         } else {
-            pairingStatusText = "Camera denied — use Match Code instead."
+            startNumberMatch("Camera denied — falling back to Match Code...")
         }
     }
 
@@ -332,6 +352,11 @@ fun MainScreen(context: Context) {
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Text(
+                        text = directionMode.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -343,6 +368,20 @@ fun MainScreen(context: Context) {
                                 onClick = { selectDirectionMode(mode) },
                                 label = { Text(mode.label, maxLines = 1) },
                                 modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    if (virtualCableMissing && directionMode.wantsMic()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "PC needs VB-CABLE installed to receive microphone audio.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                             )
                         }
                     }
@@ -360,20 +399,7 @@ fun MainScreen(context: Context) {
                     ) == PackageManager.PERMISSION_GRANTED
                     if (hasCam) launchQrScanner() else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 },
-                onNumberMatch = {
-                    isPairingBusy = true
-                    pairingStatusText = "Searching Wi-Fi & Hotspot for PC..."
-                    scope.launch {
-                        val challenges = PairingClient.discoverChallenges(context, activePcIp)
-                        isPairingBusy = false
-                        if (challenges.isEmpty()) {
-                            pairingStatusText = "No PC found. Try Scan QR or check Wi-Fi / Hotspot."
-                        } else {
-                            pairingStatusText = null
-                            activeChallenge = challenges.first()
-                        }
-                    }
-                }
+                onNumberMatch = { startNumberMatch() }
             )
 
             SavedPcsSection(

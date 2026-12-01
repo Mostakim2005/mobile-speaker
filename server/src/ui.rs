@@ -362,7 +362,7 @@ slint::slint! {
 
                         M3PillButton {
                             btn_height: 34px;
-                            label: "Phone Mic";
+                            label: "Microphone";
                             bg_color: root.audio_mode == 1 ? root.accent : transparent;
                             bg_hover: root.audio_mode == 1 ? root.accent_hover : root.card_surface;
                             fg_color: root.audio_mode == 1 ? root.accent_text : root.text_secondary;

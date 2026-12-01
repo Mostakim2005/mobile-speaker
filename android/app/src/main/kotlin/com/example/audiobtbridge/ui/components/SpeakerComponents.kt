@@ -281,7 +281,7 @@ fun QuickPairCard(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Works on Wi-Fi, Windows Hotspot, or Phone Hotspot",
+                text = "Pair once using Scan QR or Match Code — saved PCs reconnect below",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

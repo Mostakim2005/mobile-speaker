@@ -221,9 +221,35 @@ impl AudioCapturer {
         self.fader.fade_to(1.0, 10.0, 48000.0);
         
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("No output device")?;
+        let default_dev = host.default_output_device().ok_or("No output device")?;
         #[allow(deprecated)]
-        let device_name = device.name().unwrap_or_else(|_| "Unknown".to_string());
+        let default_name = default_dev.name().unwrap_or_else(|_| "Unknown".to_string());
+
+        // Guard against VB-CABLE feedback loop: VB-CABLE's installer sets "CABLE Input"
+        // as Windows' default playback device. Capturing a virtual cable while also
+        // writing phone mic audio into it would loop PC audio straight into the virtual mic.
+        let (device, device_name) = if crate::mic_receiver::is_virtual_cable_render_name(&default_name) {
+            let fallback = host
+                .output_devices()
+                .ok()
+                .and_then(|mut devs| {
+                    devs.find_map(|d| {
+                        #[allow(deprecated)]
+                        let n = d.name().ok()?;
+                        if !crate::mic_receiver::is_virtual_cable_render_name(&n) {
+                            Some((d, n))
+                        } else {
+                            None
+                        }
+                    })
+                });
+            match fallback {
+                Some((d, n)) => (d, n),
+                None => (default_dev, default_name),
+            }
+        } else {
+            (default_dev, default_name)
+        };
         
         // For WASAPI Loopback, we use the OUTPUT config of the device
         let config = device.default_output_config().map_err(|e| e.to_string())?;
