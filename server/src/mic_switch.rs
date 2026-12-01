@@ -8,7 +8,6 @@ use windows::Win32::System::Com::{
 };
 
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
-const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -31,7 +30,11 @@ struct IPolicyConfig_Vtbl {
     ) -> HRESULT,
 }
 
-windows::core::imp::define_interface!(IPolicyConfig, IPolicyConfig_Vtbl, IID_IPOLICY_CONFIG);
+windows::core::imp::define_interface!(
+    IPolicyConfig,
+    IPolicyConfig_Vtbl,
+    0xf8679f50_850a_41cf_9c72_430f290290c8
+);
 
 impl IPolicyConfig {
     unsafe fn set_default_endpoint(&self, device_id: PCWSTR, role: u32) -> HRESULT {
