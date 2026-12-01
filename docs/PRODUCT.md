@@ -42,6 +42,13 @@
 * **Visual / UI Behavior:** Tray-first Windows Slint window with Material 3 pill toggle and live connection status.
 * **Verified By:** `server/src/encoder.rs :: test_validate_config_normal`
 
+### [FEATURE: Phone-As-PC-Microphone] | Aliases: phone mic, virtual microphone, headset mode, rnnoise, vb-cable, auto-switch mic
+> **1-Line Summary:** Turns the Android phone into a low-latency PC microphone (Mic-only or simultaneous Headset Mode with hardware AEC) routed into any installed virtual audio cable, with pure-Rust RNNoise AI noise suppression and an opt-in Windows default-mic auto-switcher.
+* **Links:** `[FLOW: Phone-Mic-Uplink-And-Virtual-Cable]`, `[DECISION: Virtual-Cable-Bridge-Over-Custom-Driver]`, `[TRAP: NNNoiseless-Requires-I16-Scale]`, `[TRAP: Android14-Conditional-Mic-FGS]`
+* **User Intention (Non-Negotiable):** One app switches effortlessly between Speaker, Phone Mic, and Headset (Both) without forcing mic permissions on Speaker-only users, without Windows 11 driver-signing errors, and with an opt-in auto-switch toggle that always restores the user's real mic on disconnect.
+* **Visual / UI Behavior:** 3-way `Speaker / Phone Mic / Headset` mode selector on both Windows Slint and Android Compose, virtual-cable ready/install banner (`Get VB-CABLE`), `AI Noise Suppression (RNNoise)` toggle, and `Auto-Switch Default Windows Mic` toggle (default OFF).
+* **Verified By:** `server/src/mic_receiver.rs :: denoise_pcm_in_place_preserves_bounds_on_20ms_frame` and `server/src/mic_switch.rs :: recognizes_vb_cable_and_virtual_audio_driver_capture_names`
+
 ## 3. Planned Features & App-Merge Wishlist
 
 ### [WISHLIST: Seamless-USB-ADB-And-Tethering] | Aliases: usb wire, adb reverse, usb tethering, auto-switch

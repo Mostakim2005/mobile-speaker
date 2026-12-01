@@ -5,7 +5,8 @@ use crossbeam_channel::Receiver as CrossbeamReceiver;
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL, FindWindowW, ShowWindow, SW_HIDE};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL, FindWindowW, ShowWindow, SW_HIDE, SW_SHOWNORMAL};
 use windows::core::w;
 
 slint::slint! {
@@ -121,11 +122,20 @@ slint::slint! {
         in property <string> network_ips_text: "Detecting networks...";
         in property <string> copy_feedback_text: "";
         in property <int> refresh_counter: 0;
+        in-out property <int> audio_mode: 0; // 0 = Speaker, 1 = Mic, 2 = Both
+        in property <bool> virtual_cable_found: false;
+        in property <string> virtual_cable_text: "Checking virtual cable...";
+        in-out property <bool> denoise_enabled: true;
+        in-out property <bool> auto_switch_mic_enabled: false;
         in-out property <bool> redundancy_enabled: false;
         in-out property <bool> startup_enabled: false;
         in-out property <bool> require_pairing_enabled: false;
 
         callback toggle_server();
+        callback set_audio_mode(int);
+        callback toggle_denoise(bool);
+        callback toggle_auto_switch_mic(bool);
+        callback open_virtual_cable_guide();
         callback toggle_redundancy(bool);
         callback toggle_startup(bool);
         callback toggle_require_pairing(bool);
@@ -154,8 +164,8 @@ slint::slint! {
 
         title: "AS2P_SERVER_UI";
         icon: @image-url("as2p.png");
-        width: 440px;
-        height: 700px;
+        width: 460px;
+        height: 820px;
         background: root.bg_surface;
 
         Rectangle {
@@ -321,7 +331,7 @@ slint::slint! {
 
                 // Primary Hero Pill Action
                 M3PillButton {
-                    btn_height: 48px;
+                    btn_height: 46px;
                     label: root.is_streaming ? "Stop Listening" : "Start Listening";
                     bg_color: root.is_streaming ? root.danger_bg : root.accent;
                     bg_hover: root.is_streaming ? root.danger_hover : root.accent_hover;
@@ -329,9 +339,107 @@ slint::slint! {
                     clicked => { root.toggle_server(); }
                 }
 
+                // 3-Way Audio Mode Selector (Speaker / Mic / Both)
+                Rectangle {
+                    height: 42px;
+                    border-radius: 21px;
+                    background: root.tonal_surface;
+                    border-width: 1px;
+                    border-color: root.border_subtle;
+
+                    HorizontalLayout {
+                        padding: 4px;
+                        spacing: 4px;
+
+                        M3PillButton {
+                            btn_height: 34px;
+                            label: "Speaker";
+                            bg_color: root.audio_mode == 0 ? root.accent : transparent;
+                            bg_hover: root.audio_mode == 0 ? root.accent_hover : root.card_surface;
+                            fg_color: root.audio_mode == 0 ? root.accent_text : root.text_secondary;
+                            clicked => { root.audio_mode = 0; root.set_audio_mode(0); }
+                        }
+
+                        M3PillButton {
+                            btn_height: 34px;
+                            label: "Phone Mic";
+                            bg_color: root.audio_mode == 1 ? root.accent : transparent;
+                            bg_hover: root.audio_mode == 1 ? root.accent_hover : root.card_surface;
+                            fg_color: root.audio_mode == 1 ? root.accent_text : root.text_secondary;
+                            clicked => { root.audio_mode = 1; root.set_audio_mode(1); }
+                        }
+
+                        M3PillButton {
+                            btn_height: 34px;
+                            label: "Headset (Both)";
+                            bg_color: root.audio_mode == 2 ? root.accent : transparent;
+                            bg_hover: root.audio_mode == 2 ? root.accent_hover : root.card_surface;
+                            fg_color: root.audio_mode == 2 ? root.accent_text : root.text_secondary;
+                            clicked => { root.audio_mode = 2; root.set_audio_mode(2); }
+                        }
+                    }
+                }
+
+                // Virtual Cable Status Bar (visible when Mic or Both is active)
+                if root.audio_mode != 0 : Rectangle {
+                    height: 40px;
+                    border-radius: 14px;
+                    background: root.virtual_cable_found ? root.ok_bg : root.danger_bg;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        alignment: space-between;
+                        Text {
+                            text: root.virtual_cable_text;
+                            color: root.virtual_cable_found ? root.ok_text : root.danger_fg;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if !root.virtual_cable_found : M3PillButton {
+                            width: 108px;
+                            btn_height: 28px;
+                            label: "Get VB-CABLE";
+                            bg_color: root.card_surface;
+                            bg_hover: root.tonal_surface;
+                            fg_color: root.text_primary;
+                            clicked => { root.open_virtual_cable_guide(); }
+                        }
+                    }
+                }
+
                 // Settings Section
                 VerticalLayout {
-                    spacing: 8px;
+                    spacing: 7px;
+
+                    M3ToggleRow {
+                        title: "AI Noise Suppression (RNNoise)";
+                        subtitle: "Filters background noise from phone mic (~1% CPU)";
+                        checked <=> root.denoise_enabled;
+                        card_bg: root.card_surface;
+                        title_color: root.text_primary;
+                        sub_color: root.text_muted;
+                        accent_bg: root.accent;
+                        accent_fg: root.accent_text;
+                        track_off_bg: root.border_subtle;
+                        border_col: root.border_subtle;
+                        toggled(val) => { root.toggle_denoise(val); }
+                    }
+
+                    M3ToggleRow {
+                        title: "Auto-Switch Default Windows Mic";
+                        subtitle: "Use virtual cable on connect, restore mic on disconnect";
+                        checked <=> root.auto_switch_mic_enabled;
+                        card_bg: root.card_surface;
+                        title_color: root.text_primary;
+                        sub_color: root.text_muted;
+                        accent_bg: root.accent;
+                        accent_fg: root.accent_text;
+                        track_off_bg: root.border_subtle;
+                        border_col: root.border_subtle;
+                        toggled(val) => { root.toggle_auto_switch_mic(val); }
+                    }
 
                     M3ToggleRow {
                         title: "Require QR / Code Pairing";
@@ -387,9 +495,48 @@ slint::slint! {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioMode {
+    Speaker = 0,
+    Mic = 1,
+    Both = 2,
+}
+
+impl AudioMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Mic,
+            2 => Self::Both,
+            _ => Self::Speaker,
+        }
+    }
+
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Mic,
+            2 => Self::Both,
+            _ => Self::Speaker,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn wants_speaker(self) -> bool {
+        matches!(self, Self::Speaker | Self::Both)
+    }
+
+    pub fn wants_mic(self) -> bool {
+        matches!(self, Self::Mic | Self::Both)
+    }
+}
+
 pub enum UiMessage {
     UpdateStats { packets: u64, bitrate: i32, client_ip: Option<String> },
     SyncRedundancy(bool),
+    SyncAudioMode(AudioMode),
+    UpdateVirtualCable { found: bool, status_text: String },
     UpdatePairing {
         qr_rgba: Vec<u8>,
         qr_size: u32,
@@ -401,6 +548,9 @@ pub enum UiMessage {
 #[derive(Clone, Copy, Debug)]
 pub enum UiCommand {
     ToggleServer,
+    SetAudioMode(AudioMode),
+    SetDenoise(bool),
+    SetAutoSwitchMic(bool),
     SetRedundancy(bool),
     SetRequirePairing(bool),
     RefreshPairing,
@@ -493,6 +643,28 @@ pub fn run_ui(state: UiState, handle_tx: crossbeam_channel::Sender<slint::Weak<A
     let cmd_tx_ui = state.cmd_tx.clone();
     window.on_toggle_server(move || { let _ = cmd_tx_ui.try_send(UiCommand::ToggleServer); });
 
+    let cmd_tx_mode = state.cmd_tx.clone();
+    window.on_set_audio_mode(move |mode| { let _ = cmd_tx_mode.try_send(UiCommand::SetAudioMode(AudioMode::from_i32(mode))); });
+
+    let cmd_tx_denoise = state.cmd_tx.clone();
+    window.on_toggle_denoise(move |enabled| { let _ = cmd_tx_denoise.try_send(UiCommand::SetDenoise(enabled)); });
+
+    let cmd_tx_autoswitch = state.cmd_tx.clone();
+    window.on_toggle_auto_switch_mic(move |enabled| { let _ = cmd_tx_autoswitch.try_send(UiCommand::SetAutoSwitchMic(enabled)); });
+
+    window.on_open_virtual_cable_guide(move || {
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://vb-audio.com/Cable/"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    });
+
     let cmd_tx_redundancy = state.cmd_tx.clone();
     window.on_toggle_redundancy(move |enabled| { let _ = cmd_tx_redundancy.try_send(UiCommand::SetRedundancy(enabled)); });
 
@@ -572,6 +744,13 @@ pub fn run_ui(state: UiState, handle_tx: crossbeam_channel::Sender<slint::Weak<A
                     }
                     UiMessage::SyncRedundancy(enabled) => {
                         ui.set_redundancy_enabled(enabled);
+                    }
+                    UiMessage::SyncAudioMode(mode) => {
+                        ui.set_audio_mode(mode.as_u8() as i32);
+                    }
+                    UiMessage::UpdateVirtualCable { found, status_text } => {
+                        ui.set_virtual_cable_found(found);
+                        ui.set_virtual_cable_text(status_text.into());
                     }
                     UiMessage::UpdatePairing { qr_rgba, qr_size, match_code, ips_summary } => {
                         if qr_size > 0 && qr_rgba.len() == (qr_size * qr_size * 4) as usize {

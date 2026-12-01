@@ -39,6 +39,9 @@ class MainActivity : ComponentActivity() {
         val initialMode = try { LatencyMode.valueOf(savedModeName!!) } catch (_: Exception) { LatencyMode.BALANCE }
         AudioService.setModeOffline(initialMode)
 
+        val savedDirection = AudioDirectionMode.fromCode(prefs.getInt("direction_mode", AudioDirectionMode.SPEAKER.code))
+        AudioService.setDirectionModeOffline(savedDirection)
+
         val initialPlc = prefs.getBoolean("plc_enabled", true)
         AudioService.updatePlcEnabled(initialPlc)
 
@@ -90,6 +93,7 @@ private fun startAudioWithTarget(context: Context, serverIp: String?, token: Str
 @Composable
 fun MainScreen(context: Context) {
     val serviceState by AudioService.serviceState.collectAsState()
+    val directionMode by AudioService.audioDirectionModeFlow.collectAsState()
     val latency by AudioService.latencyFlow.collectAsState()
     val history by AudioService.latencyHistoryFlow.collectAsState()
     val currentMode by AudioService.latencyModeFlow.collectAsState()
@@ -155,6 +159,47 @@ fun MainScreen(context: Context) {
         } else {
             pairingStatusText = "Camera denied — use Match Code instead."
         }
+    }
+
+    var pendingDirectionMode by remember { mutableStateOf<AudioDirectionMode?>(null) }
+
+    fun applyDirectionMode(mode: AudioDirectionMode) {
+        prefs.edit().putInt("direction_mode", mode.code).apply()
+        AudioService.setDirectionModeOffline(mode)
+        if (serviceState) {
+            val intent = Intent(context, AudioService::class.java).apply {
+                action = AudioService.ACTION_UPDATE_DIRECTION_MODE
+                putExtra(AudioService.EXTRA_DIRECTION_MODE, mode.code)
+            }
+            context.startService(intent)
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingDirectionMode
+        pendingDirectionMode = null
+        if (granted && pending != null) {
+            applyDirectionMode(pending)
+        } else if (!granted) {
+            Toast.makeText(context, "Microphone permission is needed for Phone Mic / Headset mode", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun selectDirectionMode(mode: AudioDirectionMode) {
+        if (mode.wantsMic()) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                pendingDirectionMode = mode
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                return
+            }
+        }
+        applyDirectionMode(mode)
     }
 
     activeChallenge?.let { challenge ->
@@ -251,6 +296,17 @@ fun MainScreen(context: Context) {
                 connectedIp = connectedIp,
                 activePcName = activePcName,
                 onToggleStream = {
+                    if (!serviceState && directionMode.wantsMic()) {
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!hasMic) {
+                            pendingDirectionMode = directionMode
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            return@HeroStatusCard
+                        }
+                    }
                     val intent = Intent(context, AudioService::class.java).apply {
                         action = if (serviceState) AudioService.ACTION_STOP else AudioService.ACTION_START
                         if (!serviceState && !activePcIp.isNullOrBlank()) {
@@ -261,6 +317,37 @@ fun MainScreen(context: Context) {
                     if (serviceState) context.startService(intent) else context.startForegroundService(intent)
                 }
             )
+
+            // 3-Way Audio Direction Mode Selector (Speaker / Phone Mic / Headset)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Audio Mode",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AudioDirectionMode.entries.forEach { mode ->
+                            val selected = directionMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectDirectionMode(mode) },
+                                label = { Text(mode.label, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
 
             QuickPairCard(
                 isPairingBusy = isPairingBusy,

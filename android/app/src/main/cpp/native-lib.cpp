@@ -429,6 +429,181 @@ private:
 static AudioEngine gAudioEngine;
 
 // ---------------------------------------------------------------------------
+// Microphone capture engine (Phone -> PC uplink)
+//
+// Captures 48 kHz mono float PCM via Oboe with InputPreset::VoiceCommunication
+// so Android's hardware AEC suppresses speaker bleed in Headset (Both) mode.
+// Encodes 20 ms (960-sample) Opus VoIP frames on a dedicated worker thread and
+// delivers each packet to Kotlin via JNI.
+// ---------------------------------------------------------------------------
+class MicCaptureEngine : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
+public:
+    MicCaptureEngine() = default;
+    ~MicCaptureEngine() { stop(); }
+
+    void setPacketCallback(std::function<void(const uint8_t*, int)> cb) {
+        std::lock_guard<std::mutex> lock(mCallbackMutex);
+        mPacketCallback = std::move(cb);
+    }
+
+    int start() {
+        std::lock_guard<std::mutex> lock(mStreamMutex);
+        if (mInputStream) return 0;
+
+        int err = 0;
+        mOpusEncoder = opus_encoder_create(SAMPLE_RATE, 1, OPUS_APPLICATION_VOIP, &err);
+        if (err != OPUS_OK || !mOpusEncoder) {
+            LOGI("[Mic] Failed to create Opus encoder: %d", err);
+            mOpusEncoder = nullptr;
+            return -1;
+        }
+        opus_encoder_ctl(mOpusEncoder, OPUS_SET_BITRATE(48000));
+        opus_encoder_ctl(mOpusEncoder, OPUS_SET_COMPLEXITY(5));
+        opus_encoder_ctl(mOpusEncoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+
+        {
+            std::lock_guard<std::mutex> qLock(mQueueMutex);
+            mPcmQueue.clear();
+        }
+
+        mIsRunning = true;
+        mEncodeThread = std::thread(&MicCaptureEngine::encodeLoop, this);
+
+        oboe::AudioStreamBuilder builder;
+        builder.setDirection(oboe::Direction::Input)
+               ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+               ->setSharingMode(oboe::SharingMode::Shared)
+               ->setInputPreset(oboe::InputPreset::VoiceCommunication)
+               ->setFormat(oboe::AudioFormat::Float)
+               ->setChannelCount(1)
+               ->setSampleRate(SAMPLE_RATE)
+               ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+               ->setDataCallback(this)
+               ->setErrorCallback(this);
+
+        oboe::Result res = builder.openStream(mInputStream);
+        if (res != oboe::Result::OK || !mInputStream) {
+            LOGI("[Mic] Failed to open Oboe input stream: %s", oboe::convertToText(res));
+            mIsRunning = false;
+            mQueueCV.notify_all();
+            if (mEncodeThread.joinable()) mEncodeThread.join();
+            opus_encoder_destroy(mOpusEncoder);
+            mOpusEncoder = nullptr;
+            return -2;
+        }
+
+        res = mInputStream->requestStart();
+        if (res != oboe::Result::OK) {
+            LOGI("[Mic] Failed to start Oboe input stream: %s", oboe::convertToText(res));
+            mInputStream->close();
+            mInputStream.reset();
+            mIsRunning = false;
+            mQueueCV.notify_all();
+            if (mEncodeThread.joinable()) mEncodeThread.join();
+            opus_encoder_destroy(mOpusEncoder);
+            mOpusEncoder = nullptr;
+            return -3;
+        }
+
+        LOGI("[Mic] Oboe mic capture started (48kHz mono VoiceCommunication)");
+        return 0;
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lock(mStreamMutex);
+        mIsRunning = false;
+        mQueueCV.notify_all();
+        if (mInputStream) {
+            mInputStream->stop();
+            mInputStream->close();
+            mInputStream.reset();
+        }
+        if (mEncodeThread.joinable()) mEncodeThread.join();
+        if (mOpusEncoder) {
+            opus_encoder_destroy(mOpusEncoder);
+            mOpusEncoder = nullptr;
+        }
+        std::lock_guard<std::mutex> qLock(mQueueMutex);
+        mPcmQueue.clear();
+    }
+
+    bool onError(oboe::AudioStream *audioStream, oboe::Result error) override {
+        (void)audioStream;
+        if (error == oboe::Result::ErrorDisconnected) {
+            std::thread([this]() { stop(); start(); }).detach();
+        }
+        return false;
+    }
+
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) override {
+        (void)audioStream;
+        if (!mIsRunning || !audioData || numFrames <= 0) {
+            return oboe::DataCallbackResult::Continue;
+        }
+        const float *input = static_cast<const float *>(audioData);
+        {
+            std::lock_guard<std::mutex> lock(mQueueMutex);
+            mPcmQueue.insert(mPcmQueue.end(), input, input + numFrames);
+            // Bound queue to ~100 ms so voice latency stays tight.
+            if (mPcmQueue.size() > (size_t)(MAX_FRAME_SIZE * 5)) {
+                mPcmQueue.erase(mPcmQueue.begin(), mPcmQueue.begin() + (mPcmQueue.size() - MAX_FRAME_SIZE * 2));
+            }
+        }
+        mQueueCV.notify_one();
+        return oboe::DataCallbackResult::Continue;
+    }
+
+private:
+    void encodeLoop() {
+        std::vector<float> frame(MAX_FRAME_SIZE);
+        std::vector<uint8_t> opusOut(1024);
+
+        while (mIsRunning) {
+            {
+                std::unique_lock<std::mutex> lock(mQueueMutex);
+                mQueueCV.wait_for(lock, std::chrono::milliseconds(50), [this] {
+                    return !mIsRunning || mPcmQueue.size() >= (size_t)MAX_FRAME_SIZE;
+                });
+                if (!mIsRunning) break;
+                if (mPcmQueue.size() < (size_t)MAX_FRAME_SIZE) continue;
+                memcpy(frame.data(), mPcmQueue.data(), MAX_FRAME_SIZE * sizeof(float));
+                mPcmQueue.erase(mPcmQueue.begin(), mPcmQueue.begin() + MAX_FRAME_SIZE);
+            }
+
+            if (!mOpusEncoder) continue;
+            int bytes = opus_encode_float(
+                mOpusEncoder,
+                frame.data(),
+                MAX_FRAME_SIZE,
+                opusOut.data(),
+                (opus_int32)opusOut.size()
+            );
+            if (bytes > 0) {
+                std::function<void(const uint8_t*, int)> cb;
+                {
+                    std::lock_guard<std::mutex> cbLock(mCallbackMutex);
+                    cb = mPacketCallback;
+                }
+                if (cb) cb(opusOut.data(), bytes);
+            }
+        }
+    }
+
+    std::shared_ptr<oboe::AudioStream> mInputStream;
+    std::mutex mStreamMutex;
+    std::vector<float> mPcmQueue;
+    std::mutex mQueueMutex;
+    std::condition_variable mQueueCV;
+    std::thread mEncodeThread;
+    std::atomic<bool> mIsRunning{false};
+    OpusEncoder *mOpusEncoder = nullptr;
+    std::mutex mCallbackMutex;
+    std::function<void(const uint8_t*, int)> mPacketCallback;
+};
+
+static MicCaptureEngine gMicEngine;
+
+// ---------------------------------------------------------------------------
 // JNI callback plumbing for resend requests.
 //
 // The decode thread is a plain std::thread, not an Android-managed one, so it
@@ -438,6 +613,8 @@ static AudioEngine gAudioEngine;
 static JavaVM* gJvm = nullptr;
 static jobject gResendCallbackObj = nullptr;
 static jmethodID gResendMethod = nullptr;
+static jobject gMicCallbackObj = nullptr;
+static jmethodID gMicMethod = nullptr;
 
 extern "C" {
 
@@ -531,5 +708,71 @@ JNIEXPORT void JNICALL Java_com_example_audiobtbridge_NativeBridge_writeToNative
         gAudioEngine.pushPacket(tick, reinterpret_cast<const uint8_t*>(buffer + PACKET_HEADER_LEN), (int)length - PACKET_HEADER_LEN);
     }
     if (buffer != nullptr) env->ReleaseByteArrayElements(data, buffer, JNI_ABORT);
+}
+
+JNIEXPORT jint JNICALL Java_com_example_audiobtbridge_NativeBridge_startMicNative(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    return gMicEngine.start();
+}
+
+JNIEXPORT void JNICALL Java_com_example_audiobtbridge_NativeBridge_stopMicNative(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    gMicEngine.stop();
+}
+
+JNIEXPORT void JNICALL Java_com_example_audiobtbridge_NativeBridge_setMicCallback(JNIEnv *env, jobject thiz, jobject callback) {
+    (void)thiz;
+    if (gMicCallbackObj != nullptr) {
+        env->DeleteGlobalRef(gMicCallbackObj);
+        gMicCallbackObj = nullptr;
+    }
+    gMicMethod = nullptr;
+
+    if (callback == nullptr) {
+        gMicEngine.setPacketCallback(nullptr);
+        return;
+    }
+
+    gMicCallbackObj = env->NewGlobalRef(callback);
+    jclass cls = env->GetObjectClass(callback);
+    gMicMethod = env->GetMethodID(cls, "onMicPacket", "([B)V");
+    env->DeleteLocalRef(cls);
+
+    if (gMicMethod == nullptr) {
+        LOGI("[Mic] Mic callback has no onMicPacket(byte[]) method; mic uplink disabled");
+        env->DeleteGlobalRef(gMicCallbackObj);
+        gMicCallbackObj = nullptr;
+        gMicEngine.setPacketCallback(nullptr);
+        return;
+    }
+
+    gMicEngine.setPacketCallback([](const uint8_t* data, int len) {
+        if (gJvm == nullptr || gMicCallbackObj == nullptr || gMicMethod == nullptr || len <= 0) return;
+
+        JNIEnv* jenv = nullptr;
+        bool attached = false;
+        jint status = gJvm->GetEnv(reinterpret_cast<void**>(&jenv), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED) {
+            if (gJvm->AttachCurrentThread(&jenv, nullptr) != JNI_OK) return;
+            attached = true;
+        } else if (status != JNI_OK) {
+            return;
+        }
+
+        jbyteArray arr = jenv->NewByteArray(len);
+        if (arr != nullptr) {
+            jenv->SetByteArrayRegion(arr, 0, len, reinterpret_cast<const jbyte*>(data));
+            jenv->CallVoidMethod(gMicCallbackObj, gMicMethod, arr);
+            jenv->DeleteLocalRef(arr);
+        }
+
+        if (jenv->ExceptionCheck()) {
+            jenv->ExceptionDescribe();
+            jenv->ExceptionClear();
+        }
+        if (attached) gJvm->DetachCurrentThread();
+    });
 }
 }

@@ -32,6 +32,8 @@ use colored::*;
 mod audio;
 mod discovery;
 mod encoder;
+mod mic_receiver;
+mod mic_switch;
 mod network;
 mod pairing;
 mod ui;
@@ -39,9 +41,11 @@ mod ui;
 use crate::audio::{AudioCapturer, CaptureEvent};
 use crate::discovery::DiscoveryServer;
 use crate::encoder::{create_encoder, encode_frame, configure_encoder, validate_config};
+use crate::mic_receiver::{detect_virtual_cable_render_name, parse_mic_packet, MicReceiver};
+use crate::mic_switch::DefaultMicGuard;
 use crate::network::{parse_resend_request, ResendCache, UdpSender};
 use crate::pairing::{default_host_name, list_candidate_ipv4s, PairingOutcome, PairingSession};
-use crate::ui::{UiMessage, UiCommand, UiState, AppWindow};
+use crate::ui::{AudioMode, UiMessage, UiCommand, UiState, AppWindow};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -63,8 +67,44 @@ enum ServerState {
 enum WorkerCommand {
     Reconfigure(i32, i32),
     SetRedundancy(bool),
+    SetSpeakerActive(bool),
     /// Receiver asked for the packet carrying this media tick.
     Resend(u64),
+}
+
+const MODE_PREFIX: &[u8] = b"AS2P_MODE";
+
+fn parse_mode_packet(buf: &[u8]) -> Option<AudioMode> {
+    if buf.len() >= 10 && &buf[0..9] == MODE_PREFIX {
+        Some(AudioMode::from_u8(buf[9]))
+    } else {
+        None
+    }
+}
+
+fn build_mode_packet(mode: AudioMode) -> [u8; 10] {
+    let mut out = [0u8; 10];
+    out[0..9].copy_from_slice(MODE_PREFIX);
+    out[9] = mode.as_u8();
+    out
+}
+
+fn push_virtual_cable_status(tx: &CrossbeamSender<UiMessage>) {
+    match detect_virtual_cable_render_name() {
+        Some(name) => {
+            let short = if name.len() > 36 { format!("{}...", &name[..33]) } else { name };
+            let _ = tx.send(UiMessage::UpdateVirtualCable {
+                found: true,
+                status_text: format!("Virtual Mic Ready · {}", short),
+            });
+        }
+        None => {
+            let _ = tx.send(UiMessage::UpdateVirtualCable {
+                found: false,
+                status_text: "Virtual cable not found — install VB-CABLE".to_string(),
+            });
+        }
+    }
 }
 
 /// Send-side counters plus the client's own measurements.
@@ -195,8 +235,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut redundancy = false;
             let mut require_pairing = false;
+            let mut audio_mode = AudioMode::Speaker;
+            let denoise_enabled = Arc::new(AtomicBool::new(true));
+            let mut auto_switch_mic = false;
             let mut current_bitrate = 160000;
             let mut current_complexity = 5;
+
+            push_virtual_cable_status(&ui_stats_tx_server);
 
             let _mdns_guard = DiscoveryServer::try_new().ok().and_then(|srv| {
                 match srv.start_broadcast(12345) {
@@ -226,6 +271,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         while let Some(cmd) = cmd_rx.recv().await {
                             match cmd {
                                 UiCommand::ToggleServer => { state = ServerState::Listening; break; }
+                                UiCommand::SetAudioMode(m) => {
+                                    audio_mode = m;
+                                    push_virtual_cable_status(&ui_stats_tx_server);
+                                }
+                                UiCommand::SetDenoise(d) => denoise_enabled.store(d, Ordering::Relaxed),
+                                UiCommand::SetAutoSwitchMic(a) => auto_switch_mic = a,
                                 UiCommand::SetRedundancy(r) => redundancy = r,
                                 UiCommand::SetRequirePairing(p) => require_pairing = p,
                                 UiCommand::RefreshPairing => {
@@ -264,6 +315,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 msg = cmd_rx.recv() => {
                                     match msg {
                                         Some(UiCommand::ToggleServer) => { state = ServerState::Idle; break; }
+                                        Some(UiCommand::SetAudioMode(m)) => {
+                                            audio_mode = m;
+                                            push_virtual_cable_status(&ui_stats_tx_server);
+                                        }
+                                        Some(UiCommand::SetDenoise(d)) => denoise_enabled.store(d, Ordering::Relaxed),
+                                        Some(UiCommand::SetAutoSwitchMic(a)) => auto_switch_mic = a,
                                         Some(UiCommand::SetRedundancy(r)) => redundancy = r,
                                         Some(UiCommand::SetRequirePairing(p)) => require_pairing = p,
                                         Some(UiCommand::RefreshPairing) => {
@@ -305,6 +362,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             target_addr = Some(fixed_addr);
                                             let _ = socket.send_to(b"AS2P_OFFER", fixed_addr).await;
                                             if debug_mode { println!("{} Offer sent to {}", "[CONN]".blue(), fixed_addr); }
+                                        } else if let Some(new_mode) = parse_mode_packet(&buf[..len]) {
+                                            audio_mode = new_mode;
+                                            let _ = ui_stats_tx_server.send(UiMessage::SyncAudioMode(audio_mode));
+                                            push_virtual_cable_status(&ui_stats_tx_server);
                                         } else if len >= 16 && &buf[0..11] == b"AS2P_CONFIG" {
                                             if require_pairing && !authorized_ips.contains(&addr.ip()) {
                                                 let _ = socket.send_to(b"AS2P_PAIR_REQUIRED", addr).await;
@@ -343,10 +404,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let bitrate_worker = current_bitrate_atomic.clone();
                             let stats_worker = stats.clone();
                             let debug_mode_worker = debug_mode;
+                            let initial_speaker_active = audio_mode.wants_speaker();
 
                             let audio_handle = tokio::spawn(async move {
                                 let mut udp_sender = UdpSender::new(socket_worker, target, debug_mode_worker, redundancy, drop_rate);
-                                let mut capturer = AudioCapturer::new(debug_mode_worker).expect("Err");
+                                let mut speaker_active = initial_speaker_active;
+                                let mut capturer = if speaker_active {
+                                    AudioCapturer::new(debug_mode_worker).ok()
+                                } else {
+                                    None
+                                };
                                 let mut encoder = create_encoder().expect("Err");
                                 let _ = configure_encoder(&mut encoder, current_bitrate, current_complexity);
                                 let mut pcm_buffer = Vec::with_capacity(1920 * 10);
@@ -356,19 +423,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
                                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                let mut last_keepalive = std::time::Instant::now();
 
-                                if debug_mode_worker { println!("{} Sending initial 10 warm-up packets to {}", "[AUDIO]".green(), target); }
-                                let silence_pcm = vec![0.0f32; 1920];
-                                let silence_data = encode_frame(&mut encoder, &silence_pcm);
-                                for _ in 0..10 {
-                                    let ts = start_time.elapsed().as_millis() as u64;
-                                    let seq = sequence_worker.load(Ordering::SeqCst) as u32;
-                                    let _ = udp_sender.send_audio(seq, media_tick, ts, silence_data.clone()).await;
-                                    resend_cache.store(media_tick, ts, &silence_data);
-                                    stats_worker.packets_sent.fetch_add(1, Ordering::Relaxed);
-                                    stats_worker.bytes_sent.fetch_add(silence_data.len() as u64, Ordering::Relaxed);
-                                    media_tick += 1;
-                                    sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                if speaker_active {
+                                    if debug_mode_worker { println!("{} Sending initial 10 warm-up packets to {}", "[AUDIO]".green(), target); }
+                                    let silence_pcm = vec![0.0f32; 1920];
+                                    let silence_data = encode_frame(&mut encoder, &silence_pcm);
+                                    for _ in 0..10 {
+                                        let ts = start_time.elapsed().as_millis() as u64;
+                                        let seq = sequence_worker.load(Ordering::SeqCst) as u32;
+                                        let _ = udp_sender.send_audio(seq, media_tick, ts, silence_data.clone()).await;
+                                        resend_cache.store(media_tick, ts, &silence_data);
+                                        stats_worker.packets_sent.fetch_add(1, Ordering::Relaxed);
+                                        stats_worker.bytes_sent.fetch_add(silence_data.len() as u64, Ordering::Relaxed);
+                                        media_tick += 1;
+                                        sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                    }
                                 }
 
                                 let mut worker_stop_rx = worker_stop_rx;
@@ -376,61 +446,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 loop {
                                     tokio::select! {
                                         _ = interval.tick() => {
-                                            for _ in 0..10 {
-                                                match capturer.next_event() {
-                                                    CaptureEvent::Data(pcm) => {
-                                                        if pcm.is_empty() { break; }
-                                                        pcm_buffer.extend(pcm);
-                                                        while pcm_buffer.len() >= 1920 {
-                                                            let frame: Vec<f32> = pcm_buffer.drain(0..1920).collect();
-                                                            let data = encode_frame(&mut encoder, &frame);
-                                                            if !data.is_empty() {
-                                                                let ts = start_time.elapsed().as_millis() as u64;
-                                                                let seq = sequence_worker.load(Ordering::SeqCst) as u32;
-                                                                let _ = udp_sender.send_audio(seq, media_tick, ts, data.clone()).await;
-                                                                resend_cache.store(media_tick, ts, &data);
-                                                                stats_worker.packets_sent.fetch_add(1, Ordering::Relaxed);
-                                                                stats_worker.bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
-                                                                media_tick += 1;
-                                                                sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                            if !speaker_active {
+                                                if last_keepalive.elapsed().as_millis() >= 800 {
+                                                    let _ = udp_sender.send_control("AS2P_ALIVE").await;
+                                                    last_keepalive = std::time::Instant::now();
+                                                }
+                                                continue;
+                                            }
+                                            if let Some(ref mut cap) = capturer {
+                                                for _ in 0..10 {
+                                                    match cap.next_event() {
+                                                        CaptureEvent::Data(pcm) => {
+                                                            if pcm.is_empty() { break; }
+                                                            pcm_buffer.extend(pcm);
+                                                            while pcm_buffer.len() >= 1920 {
+                                                                let frame: Vec<f32> = pcm_buffer.drain(0..1920).collect();
+                                                                let data = encode_frame(&mut encoder, &frame);
+                                                                if !data.is_empty() {
+                                                                    let ts = start_time.elapsed().as_millis() as u64;
+                                                                    let seq = sequence_worker.load(Ordering::SeqCst) as u32;
+                                                                    let _ = udp_sender.send_audio(seq, media_tick, ts, data.clone()).await;
+                                                                    resend_cache.store(media_tick, ts, &data);
+                                                                    stats_worker.packets_sent.fetch_add(1, Ordering::Relaxed);
+                                                                    stats_worker.bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+                                                                    media_tick += 1;
+                                                                    sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    CaptureEvent::DeviceChanged(name) => {
-                                                        if debug_mode_worker { println!("{} Device Switched to {}", "[AUDIO]".green(), name); }
-                                                        pcm_buffer.clear();
-                                                    }
-                                                    CaptureEvent::Error(e) => {
-                                                        if debug_mode_worker { println!("{} Audio Error: {}", "[ERROR]".red(), e); }
-                                                        break;
+                                                        CaptureEvent::DeviceChanged(name) => {
+                                                            if debug_mode_worker { println!("{} Device Switched to {}", "[AUDIO]".green(), name); }
+                                                            pcm_buffer.clear();
+                                                        }
+                                                        CaptureEvent::Error(e) => {
+                                                            if debug_mode_worker { println!("{} Audio Error: {}", "[ERROR]".red(), e); }
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                         cmd = worker_cmd_rx.recv() => {
                                             match cmd {
+                                                Some(WorkerCommand::SetSpeakerActive(active)) => {
+                                                    if active == speaker_active { continue; }
+                                                    speaker_active = active;
+                                                    pcm_buffer.clear();
+                                                    resend_cache.clear();
+                                                    if speaker_active {
+                                                        capturer = AudioCapturer::new(debug_mode_worker).ok();
+                                                        let silence_pcm = vec![0.0f32; 1920];
+                                                        let silence_data = encode_frame(&mut encoder, &silence_pcm);
+                                                        for _ in 0..10 {
+                                                            let ts = start_time.elapsed().as_millis() as u64;
+                                                            let seq = sequence_worker.load(Ordering::SeqCst) as u32;
+                                                            let _ = udp_sender.send_audio(seq, media_tick, ts, silence_data.clone()).await;
+                                                            resend_cache.store(media_tick, ts, &silence_data);
+                                                            media_tick += 1;
+                                                            sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                                        }
+                                                    } else {
+                                                        if let Some(ref mut cap) = capturer {
+                                                            cap.start_fade_out();
+                                                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                                        }
+                                                        capturer = None;
+                                                    }
+                                                }
                                                 Some(WorkerCommand::Reconfigure(br, comp)) => {
                                                     if debug_mode_worker { println!("{} Re-configuring encoder to {}bps...", "[AUDIO]".green(), br); }
                                                     bitrate_worker.store(br, Ordering::SeqCst);
-                                                    capturer.start_fade_out();
-                                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                                    if let Some(ref mut cap) = capturer {
+                                                        cap.start_fade_out();
+                                                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                                    }
                                                     encoder = create_encoder().expect("Err");
                                                     let _ = configure_encoder(&mut encoder, br, comp);
-                                                    let _ = capturer.reinitialize();
+                                                    if let Some(ref mut cap) = capturer {
+                                                        let _ = cap.reinitialize();
+                                                    }
                                                     pcm_buffer.clear();
                                                     resend_cache.clear();
 
-                                                    let silence_pcm = vec![0.0f32; 1920];
-                                                    let silence_data = encode_frame(&mut encoder, &silence_pcm);
-                                                    for _ in 0..10 {
-                                                        let ts = start_time.elapsed().as_millis() as u64;
-                                                        let seq = sequence_worker.load(Ordering::SeqCst) as u32;
-                                                        let _ = udp_sender.send_audio(seq, media_tick, ts, silence_data.clone()).await;
-                                                        resend_cache.store(media_tick, ts, &silence_data);
-                                                        stats_worker.packets_sent.fetch_add(1, Ordering::Relaxed);
-                                                        stats_worker.bytes_sent.fetch_add(silence_data.len() as u64, Ordering::Relaxed);
-                                                        media_tick += 1;
-                                                        sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                                    if speaker_active {
+                                                        let silence_pcm = vec![0.0f32; 1920];
+                                                        let silence_data = encode_frame(&mut encoder, &silence_pcm);
+                                                        for _ in 0..10 {
+                                                            let ts = start_time.elapsed().as_millis() as u64;
+                                                            let seq = sequence_worker.load(Ordering::SeqCst) as u32;
+                                                            let _ = udp_sender.send_audio(seq, media_tick, ts, silence_data.clone()).await;
+                                                            resend_cache.store(media_tick, ts, &silence_data);
+                                                            stats_worker.packets_sent.fetch_add(1, Ordering::Relaxed);
+                                                            stats_worker.bytes_sent.fetch_add(silence_data.len() as u64, Ordering::Relaxed);
+                                                            media_tick += 1;
+                                                            sequence_worker.fetch_add(1, Ordering::SeqCst);
+                                                        }
                                                     }
                                                 }
                                                 Some(WorkerCommand::SetRedundancy(r)) => {
@@ -463,9 +573,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         _ = &mut worker_stop_rx => break,
                                     }
                                 }
-                                capturer.start_fade_out();
-                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                if let Some(ref mut cap) = capturer {
+                                    cap.start_fade_out();
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                }
                             });
+
+                            let mut mic_receiver: Option<MicReceiver> = None;
+                            let mut default_mic_guard: Option<DefaultMicGuard> = None;
+
+                            let sync_mic_pipeline = |mode: AudioMode,
+                                                     auto_switch: bool,
+                                                     mic_rx: &mut Option<MicReceiver>,
+                                                     guard: &mut Option<DefaultMicGuard>,
+                                                     denoise: &Arc<AtomicBool>,
+                                                     ui_tx: &CrossbeamSender<UiMessage>| {
+                                if mode.wants_mic() {
+                                    if mic_rx.is_none() {
+                                        match MicReceiver::open(denoise.clone()) {
+                                            Ok(rx) => {
+                                                let name = rx.device_name().to_string();
+                                                let short = if name.len() > 36 { format!("{}...", &name[..33]) } else { name };
+                                                let _ = ui_tx.send(UiMessage::UpdateVirtualCable {
+                                                    found: true,
+                                                    status_text: format!("Virtual Mic Active · {}", short),
+                                                });
+                                                *mic_rx = Some(rx);
+                                            }
+                                            Err(err) => {
+                                                let _ = ui_tx.send(UiMessage::UpdateVirtualCable {
+                                                    found: false,
+                                                    status_text: err,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if auto_switch && mic_rx.is_some() && guard.is_none() {
+                                        if let Ok(g) = DefaultMicGuard::activate_virtual_mic() {
+                                            *guard = Some(g);
+                                        }
+                                    } else if !auto_switch && guard.is_some() {
+                                        *guard = None;
+                                    }
+                                } else {
+                                    *guard = None;
+                                    *mic_rx = None;
+                                }
+                            };
+
+                            sync_mic_pipeline(
+                                audio_mode,
+                                auto_switch_mic,
+                                &mut mic_receiver,
+                                &mut default_mic_guard,
+                                &denoise_enabled,
+                                &ui_stats_tx_server,
+                            );
+                            let _ = socket.send_to(&build_mode_packet(audio_mode), target).await;
 
                             let mut last_activity_time = std::time::Instant::now();
                             let mut last_ui_update_time = std::time::Instant::now();
@@ -476,6 +640,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     cmd_msg = cmd_rx.recv() => {
                                         match cmd_msg {
                                             Some(UiCommand::ToggleServer) => { state = ServerState::Stopping; break; }
+                                            Some(UiCommand::SetAudioMode(m)) => {
+                                                audio_mode = m;
+                                                let _ = worker_cmd_tx.send(WorkerCommand::SetSpeakerActive(audio_mode.wants_speaker())).await;
+                                                sync_mic_pipeline(
+                                                    audio_mode,
+                                                    auto_switch_mic,
+                                                    &mut mic_receiver,
+                                                    &mut default_mic_guard,
+                                                    &denoise_enabled,
+                                                    &ui_stats_tx_server,
+                                                );
+                                                let _ = socket.send_to(&build_mode_packet(audio_mode), target).await;
+                                            }
+                                            Some(UiCommand::SetDenoise(d)) => {
+                                                denoise_enabled.store(d, Ordering::Relaxed);
+                                            }
+                                            Some(UiCommand::SetAutoSwitchMic(a)) => {
+                                                auto_switch_mic = a;
+                                                sync_mic_pipeline(
+                                                    audio_mode,
+                                                    auto_switch_mic,
+                                                    &mut mic_receiver,
+                                                    &mut default_mic_guard,
+                                                    &denoise_enabled,
+                                                    &ui_stats_tx_server,
+                                                );
+                                            }
                                             Some(UiCommand::SetRedundancy(r)) => {
                                                 redundancy = r;
                                                 let _ = worker_cmd_tx.send(WorkerCommand::SetRedundancy(r)).await;
@@ -511,6 +702,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             last_activity_time = std::time::Instant::now();
                                             if len >= 10 && &buf[0..10] == b"AS2P_ALIVE" {
                                                 continue;
+                                            } else if let Some((_seq, opus_payload)) = parse_mic_packet(&buf[..len]) {
+                                                if let Some(ref mut rx) = mic_receiver {
+                                                    rx.push_opus_packet(opus_payload);
+                                                }
+                                            } else if let Some(new_mode) = parse_mode_packet(&buf[..len]) {
+                                                if new_mode != audio_mode {
+                                                    audio_mode = new_mode;
+                                                    let _ = ui_stats_tx_server.send(UiMessage::SyncAudioMode(audio_mode));
+                                                    let _ = worker_cmd_tx.send(WorkerCommand::SetSpeakerActive(audio_mode.wants_speaker())).await;
+                                                    sync_mic_pipeline(
+                                                        audio_mode,
+                                                        auto_switch_mic,
+                                                        &mut mic_receiver,
+                                                        &mut default_mic_guard,
+                                                        &denoise_enabled,
+                                                        &ui_stats_tx_server,
+                                                    );
+                                                }
                                             } else if let Some(tick) = parse_resend_request(&buf[..len]) {
                                                 let _ = worker_cmd_tx.try_send(WorkerCommand::Resend(tick));
                                             } else if let Some(client) = parse_client_stats(&buf[..len]) {
@@ -547,8 +756,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                         if last_ui_update_time.elapsed().as_millis() >= 200 {
                                             if is_ui_visible_server.load(Ordering::SeqCst) {
+                                                let mic_pkts = mic_receiver.as_ref().map(|r| r.packets_received()).unwrap_or(0);
                                                 let _ = ui_stats_tx_server.send(UiMessage::UpdateStats {
-                                                    packets: sequence_atomic.load(Ordering::SeqCst),
+                                                    packets: sequence_atomic.load(Ordering::SeqCst) + mic_pkts,
                                                     bitrate: current_bitrate_atomic.load(Ordering::SeqCst),
                                                     client_ip: Some(target.to_string())
                                                 });
@@ -579,6 +789,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
 
+                            drop(default_mic_guard);
+                            drop(mic_receiver);
                             let _ = worker_stop_tx.send(());
                             let _ = audio_handle.await;
 

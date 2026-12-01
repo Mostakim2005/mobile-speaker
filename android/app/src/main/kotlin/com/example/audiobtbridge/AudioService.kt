@@ -1,10 +1,13 @@
 package com.example.audiobtbridge
 
+import android.Manifest
 import android.app.*
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.bluetooth.BluetoothDevice
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -16,6 +19,7 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +34,23 @@ import java.util.concurrent.atomic.AtomicInteger
 import com.example.audiobtbridge.latency.LatencyManager
 import com.example.audiobtbridge.latency.LatencyMode
 import com.example.audiobtbridge.latency.AudioConfig
+
+enum class AudioDirectionMode(val code: Int, val label: String) {
+    SPEAKER(0, "Speaker"),
+    MIC(1, "Phone Mic"),
+    BOTH(2, "Headset");
+
+    fun wantsSpeaker(): Boolean = this == SPEAKER || this == BOTH
+    fun wantsMic(): Boolean = this == MIC || this == BOTH
+
+    companion object {
+        fun fromCode(code: Int): AudioDirectionMode = when (code) {
+            1 -> MIC
+            2 -> BOTH
+            else -> SPEAKER
+        }
+    }
+}
 
 class AudioService : Service() {
 
@@ -58,12 +79,17 @@ class AudioService : Service() {
     @Volatile private var resendSocket: DatagramSocket? = null
     @Volatile private var resendTarget: InetAddress? = null
     private val pendingResendTicks = AtomicInteger(0)
+    private val micSeq = AtomicInteger(0)
+    private var isMicActive = false
     private var preferredServerIp: String? = null
     private var preferredPairToken: String? = null
     
     companion object {
         private val _serviceState = MutableStateFlow(false)
         val serviceState = _serviceState.asStateFlow()
+
+        private val _audioDirectionModeFlow = MutableStateFlow(AudioDirectionMode.SPEAKER)
+        val audioDirectionModeFlow = _audioDirectionModeFlow.asStateFlow()
 
         private val _latencyModeFlow = MutableStateFlow(LatencyMode.BALANCE)
         val latencyModeFlow = _latencyModeFlow.asStateFlow()
@@ -86,11 +112,13 @@ class AudioService : Service() {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_UPDATE_MODE = "ACTION_UPDATE_MODE"
+        const val ACTION_UPDATE_DIRECTION_MODE = "ACTION_UPDATE_DIRECTION_MODE"
         const val ACTION_UPDATE_PLC = "ACTION_UPDATE_PLC"
         const val ACTION_UPDATE_ADVANCED = "ACTION_UPDATE_ADVANCED"
         const val ACTION_UI_VISIBLE = "ACTION_UI_VISIBLE"
         const val ACTION_UI_HIDDEN = "ACTION_UI_HIDDEN"
         const val EXTRA_MODE = "EXTRA_MODE"
+        const val EXTRA_DIRECTION_MODE = "EXTRA_DIRECTION_MODE"
         const val EXTRA_PLC = "EXTRA_PLC"
         const val EXTRA_BITRATE = "EXTRA_BITRATE"
         const val EXTRA_COMPLEXITY = "EXTRA_COMPLEXITY"
@@ -109,6 +137,10 @@ class AudioService : Service() {
 
         // Client -> server: "AS2P_RESEND" + tick(8)
         private const val RESEND_PREFIX = "AS2P_RESEND"
+        // Client -> server: "AS2P_MIC" + seq(4) + Opus mono payload
+        private const val MIC_PREFIX = "AS2P_MIC"
+        // Bidirectional: "AS2P_MODE" + mode(1)
+        private const val MODE_PREFIX = "AS2P_MODE"
         // Client -> server: "AS2P_STATS" + 5 x u32 (max latency ms, avg latency ms,
         // late percent x100, loss percent x100, underflow count)
         private const val STATS_PREFIX = "AS2P_STATS"
@@ -119,6 +151,7 @@ class AudioService : Service() {
         private const val MAX_INFLIGHT_RESENDS = 16
 
         fun setModeOffline(mode: LatencyMode) { _latencyModeFlow.value = mode }
+        fun setDirectionModeOffline(mode: AudioDirectionMode) { _audioDirectionModeFlow.value = mode }
         
         fun updatePlcEnabled(enabled: Boolean) {
             serviceInstance?.let {
@@ -200,6 +233,28 @@ class AudioService : Service() {
         currentNotification = notification
     }
 
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun currentForegroundServiceTypes(): Int {
+        val mode = _audioDirectionModeFlow.value
+        val micAllowed = mode.wantsMic() && hasRecordAudioPermission()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            when {
+                mode == AudioDirectionMode.MIC && micAllowed ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                mode == AudioDirectionMode.BOTH && micAllowed ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        }
+    }
+
     /**
      * Puts the service in the foreground with the notification we last built.
      * Must be called once for every startForegroundService() request, see the
@@ -208,7 +263,7 @@ class AudioService : Service() {
     private fun promoteToForeground(notification: Notification) {
         currentNotification = notification
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(1, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            startForeground(1, notification, currentForegroundServiceTypes())
         } else startForeground(1, notification)
     }
 
@@ -312,6 +367,10 @@ class AudioService : Service() {
                 val modeName = intent.getStringExtra(EXTRA_MODE)
                 modeName?.let { updateLatencyMode(LatencyMode.valueOf(it)) }
             }
+            ACTION_UPDATE_DIRECTION_MODE -> {
+                val code = intent.getIntExtra(EXTRA_DIRECTION_MODE, AudioDirectionMode.SPEAKER.code)
+                syncDirectionMode(AudioDirectionMode.fromCode(code), notifyServer = true)
+            }
             ACTION_UPDATE_PLC -> {
                 val enabled = intent.getBooleanExtra(EXTRA_PLC, true)
                 NativeBridge.setPlcEnabled(enabled)
@@ -357,10 +416,7 @@ class AudioService : Service() {
             .addAction(R.drawable.ic_stop, "Stop", stopPendingIntent)
             .build()
             
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(1, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else startForeground(1, notification)
-        currentNotification = notification
+        promoteToForeground(notification)
         
         isRunning = true
         _serviceState.value = true
@@ -385,6 +441,8 @@ class AudioService : Service() {
 
         NativeBridge.initNative()
         NativeBridge.setResendCallback(ResendRequester { tick -> requestResend(tick) })
+        NativeBridge.setMicCallback(MicPacketSender { opusBytes -> sendMicPacket(opusBytes) })
+        syncDirectionMode(_audioDirectionModeFlow.value, notifyServer = false)
         
         // --- Sync Settings to Native layer ---
         val prefs = getSharedPreferences("AS2P_Prefs", Context.MODE_PRIVATE)
@@ -496,6 +554,8 @@ class AudioService : Service() {
                                 
                                 // Fix: Explicitly apply current mode settings to Native & Server upon connection
                                 updateLatencyMode(_latencyModeFlow.value)
+                                sendModeToServer(_audioDirectionModeFlow.value)
+                                syncDirectionMode(_audioDirectionModeFlow.value, notifyServer = false)
                                 
                                 lastAudioTime = System.currentTimeMillis()
                                 configRetryCount = 0
@@ -503,6 +563,19 @@ class AudioService : Service() {
                         } else if (len >= 18 && String(data, 0, 18) == "AS2P_PAIR_REQUIRED") {
                             _pairingRequiredFlow.value = true
                             log("Pairing required — use QR or Number Match")
+                        } else if (len >= 10 && String(data, 0, 10) == "AS2P_ALIVE") {
+                            // Server heartbeat during Mic-only mode (no speaker frames sent)
+                            _isSearchingFlow.value = false
+                            _pairingRequiredFlow.value = false
+                            lastAudioTime = System.currentTimeMillis()
+                            configRetryCount = 0
+                        } else if (len >= 10 && String(data, 0, 9) == MODE_PREFIX) {
+                            val remoteMode = AudioDirectionMode.fromCode(data[9].toInt() and 0xFF)
+                            if (remoteMode != _audioDirectionModeFlow.value) {
+                                serviceScope.launch(Dispatchers.Main) {
+                                    syncDirectionMode(remoteMode, notifyServer = false)
+                                }
+                            }
                         } else if (len > 10 && String(data, 0, 10) == "AS2P_AUDIO") {
                             _isSearchingFlow.value = false
                             _pairingRequiredFlow.value = false
@@ -760,6 +833,65 @@ class AudioService : Service() {
         }
     }
 
+    private fun syncDirectionMode(mode: AudioDirectionMode, notifyServer: Boolean) {
+        _audioDirectionModeFlow.value = mode
+        if (isRunning) {
+            currentNotification?.let { promoteToForeground(it) }
+            if (mode.wantsMic()) {
+                if (hasRecordAudioPermission()) {
+                    if (!isMicActive) {
+                        val rc = NativeBridge.startMicNative()
+                        isMicActive = (rc == 0)
+                        if (!isMicActive) {
+                            log("Mic capture failed to start (code=$rc)")
+                        }
+                    }
+                } else {
+                    log("Mic permission required for ${mode.label} mode")
+                }
+            } else if (isMicActive) {
+                NativeBridge.stopMicNative()
+                isMicActive = false
+            }
+        }
+        if (notifyServer) {
+            sendModeToServer(mode)
+        }
+    }
+
+    private fun sendModeToServer(mode: AudioDirectionMode) {
+        val target = resendTarget ?: serverAddress ?: return
+        val socket = resendSocket ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val packet = ByteArray(MODE_PREFIX.length + 1)
+                System.arraycopy(MODE_PREFIX.toByteArray(), 0, packet, 0, MODE_PREFIX.length)
+                packet[MODE_PREFIX.length] = mode.code.toByte()
+                socket.send(DatagramPacket(packet, packet.size, target, 12345))
+            } catch (e: Exception) {
+                Log.w("AS2P_Diag", "[Net] Mode send failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun sendMicPacket(opusBytes: ByteArray) {
+        val target = resendTarget ?: return
+        val socket = resendSocket ?: return
+        if (opusBytes.isEmpty()) return
+        try {
+            val seq = micSeq.getAndIncrement()
+            val packet = ByteBuffer.allocate(MIC_PREFIX.length + 4 + opusBytes.size)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .put(MIC_PREFIX.toByteArray())
+                .putInt(seq)
+                .put(opusBytes)
+                .array()
+            socket.send(DatagramPacket(packet, packet.size, target, 12345))
+        } catch (e: Exception) {
+            // Drop single uplink frame silently on transient network error
+        }
+    }
+
     private fun sendConfigToServer(config: AudioConfig) {
         currentActiveConfig = config
         val target = serverAddress ?: return
@@ -942,6 +1074,9 @@ class AudioService : Service() {
         serviceScope.cancel()
         sendGoodbyeToServer() // 主動告訴 Server 我要斷開了
         NativeBridge.setResendCallback(null)
+        NativeBridge.setMicCallback(null)
+        NativeBridge.stopMicNative()
+        isMicActive = false
         NativeBridge.stopNative()
         udpSocket?.close()
         resendSocket?.close()

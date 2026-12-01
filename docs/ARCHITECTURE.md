@@ -79,6 +79,22 @@ flowchart TB
   * `android/app/src/main/kotlin/com/example/audiobtbridge/AudioService.kt :: AudioService`
   * `android/app/src/main/cpp/adaptive_buffer.h :: AdaptiveBuffer`
 
+### [FLOW: Phone-Mic-Uplink-And-Virtual-Cable] | Aliases: phone mic, oboe input, rnnoise, virtual cable, ipolicyconfig, headset mode
+> **1-Line Summary:** Captures 48 kHz mono voice on Android via Oboe (`VoiceCommunication` AEC), streams Opus VoIP frames (`AS2P_MIC`) over UDP 12345, optionally denoises with `nnnoiseless` (RNNoise), and plays into VB-CABLE or Virtual-Audio-Driver with an optional RAII default-mic switcher.
+* **Links:** `[FEATURE: Phone-As-PC-Microphone]`, `[SUBSYSTEM: Audio-Transport-And-Sync]`, `[DECISION: Virtual-Cable-Bridge-Over-Custom-Driver]`, `[TRAP: NNNoiseless-Requires-I16-Scale]`, `[TRAP: Android14-Conditional-Mic-FGS]`
+* **Plain-English Walkthrough:**
+  1. Selecting **Phone Mic** or **Headset (Both)** on Android or Windows syncs `AS2P_MODE` over UDP 12345; Android requests `RECORD_AUDIO` only when mic is wanted and attaches `FOREGROUND_SERVICE_TYPE_MICROPHONE` conditionally.
+  2. `MicCaptureEngine` opens Oboe `Direction::Input` with `InputPreset::VoiceCommunication` (enabling hardware AEC in Headset mode), encodes 20 ms mono Opus VoIP frames (48 kbps), and sends `AS2P_MIC` + `seq(u32)` + payload via JNI to `AudioService`.
+  3. On Windows, `MicReceiver` decodes Opus mono PCM, optionally runs `nnnoiseless::DenoiseState` (scaled to `i16` range across two 480-sample chunks), caps queue depth at 120 ms to prevent voice lag, and plays into the detected virtual cable (`CABLE Input` / `Virtual Audio Driver`).
+  4. When **Auto-Switch Default Windows Mic** is enabled, `DefaultMicGuard` switches Windows' default recording endpoint to `CABLE Output` via `IPolicyConfig` and restores the previous microphone automatically on drop.
+* **Code Anchors:**
+  * `server/src/mic_receiver.rs :: MicReceiver`
+  * `server/src/mic_receiver.rs :: denoise_pcm_in_place`
+  * `server/src/mic_switch.rs :: DefaultMicGuard`
+  * `server/src/ui.rs :: AudioMode`
+  * `android/app/src/main/cpp/native-lib.cpp :: MicCaptureEngine`
+  * `android/app/src/main/kotlin/com/example/audiobtbridge/AudioService.kt :: AudioDirectionMode`
+
 ## 4. Recipes: How to Add New Things Safely
 * **To extend pairing payload fields:**
   1. Add optional query parameter in `server/src/pairing.rs :: build_qr_uri`.

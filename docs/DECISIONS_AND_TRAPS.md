@@ -27,6 +27,14 @@
   * **Rejected / Waived:** Local-only builds requiring heavy Rust + Android NDK installations locally.
   * **Chosen:** Public GitHub repository with `.github/workflows/ci.yml` uploading CI build artifacts (`server.exe` and `app-debug.apk`) for intermediate testing and saving `vX.Y.Z` tags for milestone releases.
 
+### [DECISION: Virtual-Cable-Bridge-Over-Custom-Driver] | Aliases: vb-cable, virtual audio driver, sysvad, phone mic, nnnoiseless, voxbridge
+> **1-Line Summary:** Route decoded phone microphone audio into any installed virtual audio cable (VB-CABLE or MIT Virtual-Audio-Driver) via `cpal` + pure-Rust `nnnoiseless` RNNoise and opt-in `IPolicyConfig` auto-switching instead of bundling an unsigned kernel driver.
+* **Links:** `[FEATURE: Phone-As-PC-Microphone]`, `[FLOW: Phone-Mic-Uplink-And-Virtual-Cable]`
+* **Decision Maker:** `[DECIDED BY: HUMAN]`
+* **Options Considered:**
+  * **Rejected / Waived:** Forking/bundling a custom SysVAD kernel driver (requires EV/WHQL signing or Windows 11 Test Signing Mode and hits Code 52), or copying GPL-3.0 apps (`AndroidMic`, `MicYou`) which conflict with PolyForm Noncommercial.
+  * **Chosen:** Virtual-cable bridge (`cpal` auto-detecting VB-CABLE Input or OSS Virtual-Audio-Driver), pure-Rust `nnnoiseless` (BSD-3-Clause, ~150 KB / ~1% CPU), and opt-in RAII `DefaultMicGuard` borrowed from MIT-licensed `VoxBridge` patterns.
+
 ---
 
 ## 2. Do-Not-Touch Engineering Landmines (Traps)
@@ -79,3 +87,19 @@
 * **Why This Trap Exists (Plain English):** Android exposes MTP/ADB/RNDIS over USB rather than a UAC2 audio sink gadget, and Windows Public firewall profiles silently drop UDP discovery replies on tethered adapters.
 * **Protected Code Anchors:**
   * `server/src/main.rs :: bind_socket`
+
+### [TRAP: NNNoiseless-Requires-I16-Scale] | Aliases: nnnoiseless silence, rnnoise scaling, muted mic, i16 float range
+> **1-Line Summary:** `nnnoiseless::DenoiseState::process_frame` expects `f32` samples scaled to `i16` range `[-32768.0, 32767.0]`; passing normalized `[-1.0, 1.0]` floats causes RNNoise to treat speech as silence and mute the microphone.
+* **Links:** `[FEATURE: Phone-As-PC-Microphone]`, `[FLOW: Phone-Mic-Uplink-And-Virtual-Cable]`
+* **Strict Rule:** **ALWAYS** multiply `[-1.0, 1.0]` PCM by `32768.0` before calling `DenoiseState::process_frame` and divide by `32768.0` afterward inside `denoise_pcm_in_place`.
+* **Why This Trap Exists (Plain English):** Xiph's RNNoise neural network was trained on 16-bit integer amplitudes stored in `float`; normalized floats look ~90 dB below noise floor and get suppressed to zero.
+* **Protected Code Anchors:**
+  * `server/src/mic_receiver.rs :: denoise_pcm_in_place`
+
+### [TRAP: Android14-Conditional-Mic-FGS] | Aliases: foregroundServiceType microphone, SecurityException, android 14 mic permission
+> **1-Line Summary:** On Android 14+ (API 34+), passing `FOREGROUND_SERVICE_TYPE_MICROPHONE` without granted `RECORD_AUDIO` crashes with `SecurityException`; attach the microphone FGS type only when Mic/Headset mode is active and permission is granted.
+* **Links:** `[FEATURE: Phone-As-PC-Microphone]`, `[FLOW: Phone-Mic-Uplink-And-Virtual-Cable]`
+* **Strict Rule:** **NEVER** unconditionally pass `FOREGROUND_SERVICE_TYPE_MICROPHONE` in `AudioService.promoteToForeground`; gate it on `mode.wantsMic() && hasRecordAudioPermission()`.
+* **Why This Trap Exists (Plain English):** Speaker-only users should never be forced to grant microphone permission, and Android 14 enforces runtime permission checks when starting a microphone-typed foreground service.
+* **Protected Code Anchors:**
+  * `android/app/src/main/kotlin/com/example/audiobtbridge/AudioService.kt :: currentForegroundServiceTypes`

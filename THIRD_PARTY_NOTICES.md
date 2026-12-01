@@ -8,7 +8,8 @@ This repository is forked from [`anton1615/PC-Audio-Stream-to-Phone`](https://gi
 | :--- | :--- | :--- | :--- | :--- |
 | AS2P Base (`server/` & `android/`) | MIT | v1.3.4 | https://github.com/anton1615/PC-Audio-Stream-to-Phone | Upstream capture, Opus pipeline, Oboe output, adaptive jitter buffer. |
 | `cpal` | Apache-2.0 | 0.17.1 | https://github.com/RustAudio/cpal | Windows WASAPI loopback audio capture. |
-| `audiopus` / `libopus` | MIT / BSD-3-Clause | 0.2.0 | https://opus-codec.org/ | Opus 48 kHz stereo audio encoding and decoding with PLC. |
+| `audiopus` / `libopus` | MIT / BSD-3-Clause | 0.2.0 | https://opus-codec.org/ | Opus 48 kHz stereo/mono audio encoding and decoding with PLC. |
+| `nnnoiseless` | BSD-3-Clause | 0.5 | https://github.com/jneem/nnnoiseless | Pure-Rust port of Xiph RNNoise for real-time AI microphone noise suppression. |
 | `rubato` | MIT | 0.16.1 | https://github.com/HEnquist/rubato | Sample-rate resampling to 48 kHz. |
 | `slint` | GPL-3.0 / Royalty-free | 1.9.1 | https://slint.dev/ | Desktop GUI toolkit (`renderer-software`). |
 | `oboe` | Apache-2.0 | FetchContent | https://github.com/google/oboe | Low-latency Android C++ audio output (AAudio / OpenSL ES). |

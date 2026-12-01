@@ -35,4 +35,6 @@
 * **`[TRAP: Pairing-Replies-Must-Use-Sender-Port]`:** Always reply to `AS2P_QR_PAIR`, `AS2P_PAIR_PROBE`, and `AS2P_PAIR_VERIFY` using the caller's exact `addr` port, never hardcoded `:12345`.
 * **`[TRAP: JNI-OnLoad-Extern-C]`:** Never put `JNI_OnLoad` outside `extern "C"` in `native-lib.cpp`; C++ name-mangling silently leaves `gJvm` null and breaks retransmission callbacks.
 * **`[TRAP: WASAPI-Loopback-Silence-Stall]`:** Never assume WASAPI loopback emits continuous frames when Windows is silent; keep warm-up silence and media-tick separation intact.
-* **`[TRAP: Android-USB-Needs-ADB-Or-Tethering]`:** Never assume stock unrooted Android acts as a plug-and-play USB Audio Class speaker; wired streaming needs USB RNDIS tethering (UDP) or `adb reverse` TCP tunneling.
+* **`[TRAP: Android-USB-Needs-ADB-Or-Tethering]`:** Never assume stock unrooted Android acts as a plug-and-play USB Audio Class speaker; wired streaming requires USB RNDIS tethering (UDP) or `adb reverse` TCP tunneling.
+* **`[TRAP: NNNoiseless-Requires-I16-Scale]`:** Always scale `[-1.0, 1.0]` PCM to `[-32768.0, 32767.0]` before calling `nnnoiseless::DenoiseState::process_frame` and scale back afterward.
+* **`[TRAP: Android14-Conditional-Mic-FGS]`:** Only attach `FOREGROUND_SERVICE_TYPE_MICROPHONE` in `AudioService` when Mic/Headset mode is active and `RECORD_AUDIO` is granted.

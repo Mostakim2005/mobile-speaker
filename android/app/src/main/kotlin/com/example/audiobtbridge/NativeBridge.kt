@@ -11,6 +11,14 @@ fun interface ResendRequester {
     fun onResendRequest(tick: Long)
 }
 
+/**
+ * Receives encoded 20 ms mono Opus microphone frames from the native Oboe
+ * capture thread to transmit back to the PC server.
+ */
+fun interface MicPacketSender {
+    fun onMicPacket(opusBytes: ByteArray)
+}
+
 object NativeBridge {
     init {
         System.loadLibrary("audiobtbridge")
@@ -41,4 +49,7 @@ object NativeBridge {
      * compiled to exactly that descriptor.
      */
     external fun setResendCallback(callback: ResendRequester?)
+    external fun startMicNative(): Int
+    external fun stopMicNative()
+    external fun setMicCallback(callback: MicPacketSender?)
 }
