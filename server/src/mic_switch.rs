@@ -1,4 +1,4 @@
-use windows::core::{GUID, HRESULT, Interface, PCWSTR};
+use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
@@ -8,10 +8,11 @@ use windows::Win32::System::Com::{
 };
 
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
 #[repr(C)]
 #[allow(non_snake_case)]
-struct IPolicyConfig_Vtbl {
+struct IPolicyConfigVtbl {
     base: windows::core::IUnknown_Vtbl,
     GetMixFormat: usize,
     GetDeviceFormat: usize,
@@ -28,19 +29,6 @@ struct IPolicyConfig_Vtbl {
         wszDeviceId: PCWSTR,
         eRole: u32,
     ) -> HRESULT,
-}
-
-windows::core::imp::define_interface!(
-    IPolicyConfig,
-    IPolicyConfig_Vtbl,
-    0xf8679f50_850a_41cf_9c72_430f290290c8
-);
-
-impl IPolicyConfig {
-    unsafe fn set_default_endpoint(&self, device_id: PCWSTR, role: u32) -> HRESULT {
-        let vtable = self.vtable();
-        unsafe { (vtable.SetDefaultEndpoint)(self.as_raw(), device_id, role) }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,18 +100,30 @@ fn set_default_endpoint_all_roles(device_id: &str) -> Result<(), String> {
     ensure_com_initialized();
     let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-            .map_err(|e| format!("IPolicyConfig unavailable: {}", e))?;
+        let unk: IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+            .map_err(|e| format!("CPolicyConfigClient unavailable: {}", e))?;
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        unk.query(&IID_IPOLICY_CONFIG, &mut raw)
+            .ok()
+            .map_err(|e| format!("IPolicyConfig QueryInterface failed: {}", e))?;
+        if raw.is_null() {
+            return Err("IPolicyConfig pointer was null".to_string());
+        }
+
+        let vtbl = *(raw as *const *const IPolicyConfigVtbl);
         let pcwstr = PCWSTR(wide.as_ptr());
+        let mut result = Ok(());
         // Apply to eConsole (0), eMultimedia (1), and eCommunications (2).
         for role in 0u32..3 {
-            policy
-                .set_default_endpoint(pcwstr, role)
-                .ok()
-                .map_err(|e| format!("SetDefaultEndpoint(role={}) failed: {}", role, e))?;
+            let hr = ((*vtbl).SetDefaultEndpoint)(raw, pcwstr, role);
+            if hr.is_err() {
+                result = Err(format!("SetDefaultEndpoint(role={}) failed: {}", role, hr));
+                break;
+            }
         }
+        ((*vtbl).base.Release)(raw);
+        result
     }
-    Ok(())
 }
 
 /// RAII guard that switches the Windows default recording device to the virtual
