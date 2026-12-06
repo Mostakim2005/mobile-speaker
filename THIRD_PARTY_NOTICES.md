@@ -23,4 +23,4 @@ This repository is forked from [`anton1615/PC-Audio-Stream-to-Phone`](https://gi
 
 | Component | License | Version | Source / Upstream | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| GitHub Actions CI (`ci.yml`) | MIT / Template | — | `%USERPROFILE%\.agent-templates\templates\ci.yml` | Automated build, test, and doc-parity verification. |
+| GitHub Actions CI (`ci.yml`) | MIT / Template | — | `%USERPROFILE%\.agent-framework\templates\ci.yml` | Automated build, test, and doc-parity verification. |
